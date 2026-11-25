@@ -3,12 +3,14 @@
 """
 Pulse · 本机服务状态监控
 ------------------------
-一个单文件后端 + 静态前端的小型监控面板：
+单文件后端 + 静态前端的小型监控面板：
 
-* 实时采集本机 CPU / 内存 / 磁盘 / 网络 / 进程（按服务名聚合）
-* 通过 SSE 把每秒的快照推给浏览器，页面内即时刷新
-* 超过阈值时在页面内推送告警（右下角消息 + 告警中心 + 可选浏览器通知）
-* 仅依赖 fastapi / uvicorn / psutil，可直接搬到自己服务器上跑
+* 采集本机 CPU / 内存 / 磁盘 / 网络 / 进程（按服务名聚合）
+* 采集层做了平台优化：Windows 走 NtQuerySystemInformation 一次拿全部进程，
+  Linux/macOS 走 psutil；解耦了"补全路径/账户"和"端口扫描"两个慢操作
+* SSE 实时推送，页面内增量渲染（不整表重绘）
+* 阈值告警支持"持续 N 秒"防抖、临时静音、服务重启/退出提醒
+* 仅依赖 fastapi / uvicorn / psutil
 
 本地启动：  python app.py            # 默认 http://127.0.0.1:8777
 服务器启动：HOST=0.0.0.0 PORT=8777 PULSE_TOKEN=你的口令 python app.py
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
+import ctypes
 import json
 import os
 import platform
@@ -28,7 +31,7 @@ import time
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import psutil
 import uvicorn
@@ -40,10 +43,17 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 CONFIG_PATH = Path(os.environ.get("PULSE_CONFIG", BASE_DIR / "config.json"))
 TOKEN = os.environ.get("PULSE_TOKEN", "").strip()
+IS_WINDOWS = os.name == "nt"
+CORES = psutil.cpu_count(logical=True) or 1
+
+SYSTEM_USERS = {
+    "nt authority\\system", "nt authority\\local service", "nt authority\\network service",
+    "system", "localsystem", "root", "daemon", "window manager",
+}
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "interval": 2.0,
-    "cooldown": 60,  # 同一条告警的最短重复推送间隔（秒）
+    "cooldown": 60,          # 同一条告警的最短重复推送间隔（秒）
     "thresholds": {
         "system_cpu": 85.0,
         "system_mem": 85.0,
@@ -51,28 +61,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "service_cpu": 60.0,
         "service_mem_mb": 1024.0,
         "alert_all_services": False,
+        "sustain_seconds": 4.0,   # 连续超标多久才推送，防抖动误报
     },
-    # 监控名单：[{"name": "python.exe", "cpu": 40, "mem_mb": 800}]
     "watch": [],
-    "exclude": ["Idle", "System Idle Process", "Memory Compression"],
+    "exclude": ["Idle", "System Idle Process", "Memory Compression", "Registry"],
     "notify_browser": True,
     "hide_system": True,
-}
-
-CORES = psutil.cpu_count(logical=True) or 1
-SYSTEM_USERS = {
-    "nt authority\\system",
-    "nt authority\\local service",
-    "nt authority\\network service",
-    "system",
-    "localsystem",
-    "root",
-    "daemon",
+    "mute_until": 0.0,       # 静音截止时间戳
 }
 
 
 # --------------------------------------------------------------------------- #
-# 配置文件
+# 配置
 # --------------------------------------------------------------------------- #
 def deep_merge(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(base)
@@ -93,18 +93,15 @@ class ConfigStore:
     def _load(self) -> Dict[str, Any]:
         if self.path.exists():
             try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                return deep_merge(DEFAULT_CONFIG, raw)
-            except Exception as exc:  # 配置坏了就回退默认值，别让监控起不来
-                print(f"[pulse] 读取配置失败，使用默认值: {exc}")
+                return deep_merge(DEFAULT_CONFIG, json.loads(self.path.read_text(encoding="utf-8")))
+            except Exception as exc:
+                print(f"[pulse] 配置读取失败，使用默认值: {exc}")
         return json.loads(json.dumps(DEFAULT_CONFIG))
 
     def save(self) -> None:
         with self._lock:
             tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.path)
 
     def update(self, patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -118,6 +115,7 @@ class ConfigStore:
         d = self.data
         d["interval"] = min(10.0, max(0.5, float(d.get("interval", 2.0))))
         d["cooldown"] = max(5, int(d.get("cooldown", 60)))
+        d["mute_until"] = max(0.0, float(d.get("mute_until", 0) or 0))
         th = d.setdefault("thresholds", {})
         for key, value in DEFAULT_CONFIG["thresholds"].items():
             if isinstance(value, bool):
@@ -127,6 +125,7 @@ class ConfigStore:
                     th[key] = float(th.get(key, value))
                 except (TypeError, ValueError):
                     th[key] = value
+        th["sustain_seconds"] = min(600.0, max(0.0, th["sustain_seconds"]))
         watch = []
         for item in d.get("watch", []) or []:
             name = str(item.get("name", "")).strip()
@@ -148,21 +147,286 @@ CONFIG = ConfigStore(CONFIG_PATH)
 
 
 # --------------------------------------------------------------------------- #
-# 采集器
+# 采集源：一次拿全量进程
 # --------------------------------------------------------------------------- #
-def _is_system_name(exclude: List[str], name: str, exe: Optional[str]) -> bool:
-    if name in exclude:
-        return True
-    if exe:
-        low = exe.lower()
-        if low.startswith("c:\\windows") or low.startswith("/usr/sbin/"):
-            return True
-    return False
+class BaseSource:
+    """返回 [{pid,name,cpu,mem,threads,session,started,status}]，cpu 为相对单核百分比。"""
+    kind = "psutil"
+
+    def sample(self) -> List[Dict[str, Any]]:  # pragma: no cover - 接口定义
+        raise NotImplementedError
 
 
+class PsutilSource(BaseSource):
+    """通用实现（Linux / macOS / 兜底），复用 Process 对象避免反复建句柄。"""
+
+    kind = "psutil"
+
+    def __init__(self) -> None:
+        self._procs: Dict[int, psutil.Process] = {}
+        psutil.cpu_percent(None)
+        for proc in psutil.process_iter():
+            try:
+                proc.cpu_percent(None)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+    def sample(self) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        alive: Set[int] = set()
+        for pid in psutil.pids():
+            alive.add(pid)
+            proc = self._procs.get(pid)
+            if proc is None:
+                try:
+                    proc = psutil.Process(pid)
+                    proc.cpu_percent(None)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    continue
+                self._procs[pid] = proc
+            try:
+                with proc.oneshot():
+                    mi = proc.memory_info()
+                    cpu = proc.cpu_percent(None) or 0.0
+                    threads = proc.num_threads()
+                    started = proc.create_time()
+                    status = proc.status()
+                    name = proc.name()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                self._procs.pop(pid, None)
+                continue
+            rows.append({
+                "pid": pid,
+                "name": name,
+                "cpu": round(min(cpu, CORES * 100.0), 2),
+                "mem": int(mi.rss),
+                "threads": threads,
+                "session": None,
+                "started": started,
+                "status": status,
+            })
+        for pid in list(self._procs):
+            if pid not in alive:
+                self._procs.pop(pid, None)
+        return rows
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [("Length", ctypes.c_uint16), ("MaximumLength", ctypes.c_uint16),
+                ("Buffer", ctypes.c_void_p)]
+
+
+class _SYSTEM_PROCESS_INFORMATION(ctypes.Structure):
+    """Win64 下 SYSTEM_PROCESS_INFORMATION 的前缀部分（字段足够覆盖所需信息）。"""
+    _fields_ = [
+        ("NextEntryOffset", ctypes.c_uint32),
+        ("NumberOfThreads", ctypes.c_uint32),
+        ("WorkingSetPrivateSize", ctypes.c_int64),
+        ("HardFaultCount", ctypes.c_uint32),
+        ("NumberOfThreadsHighWatermark", ctypes.c_uint32),
+        ("CycleTime", ctypes.c_uint64),
+        ("CreateTime", ctypes.c_int64),
+        ("UserTime", ctypes.c_int64),
+        ("KernelTime", ctypes.c_int64),
+        ("ImageName", _UNICODE_STRING),
+        ("BasePriority", ctypes.c_int32),
+        ("UniqueProcessId", ctypes.c_void_p),
+        ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+        ("HandleCount", ctypes.c_uint32),
+        ("SessionId", ctypes.c_uint32),
+        ("UniqueProcessKey", ctypes.c_void_p),
+        ("PeakVirtualSize", ctypes.c_size_t),
+        ("VirtualSize", ctypes.c_size_t),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+    ]
+
+
+class WinProcessSource(BaseSource):
+    """Windows 快路径：一次系统调用拿到全部进程的 CPU 时间/工作集/线程数。
+
+    逐个 psutil.Process(pid) 查询在本机实测约 7ms/进程，380 个进程就是 2.7s，
+    比采样间隔还长；而 NtQuerySystemInformation 一次只需 ~3ms。
+    """
+
+    kind = "ntquery"
+    _STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+    _EPOCH_DIFF = 11644473600  # 1601 -> 1970 秒差
+
+    def __init__(self) -> None:
+        self._ntdll = ctypes.WinDLL("ntdll")
+        self._ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+        self._ntdll.NtQuerySystemInformation.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        self._size = 4 * 1024 * 1024
+        self._buf = ctypes.create_string_buffer(self._size)
+        self._prev: Dict[int, Tuple[float, float]] = {}
+        self._last_ts = 0.0
+        self.sample()  # 建立 CPU 增量基线
+
+    def _query(self) -> None:
+        ret = ctypes.c_uint32()
+        while True:
+            status = self._ntdll.NtQuerySystemInformation(
+                5, self._buf, self._size, ctypes.byref(ret)) & 0xFFFFFFFF
+            if status == 0:
+                return
+            if status == self._STATUS_INFO_LENGTH_MISMATCH and self._size < 64 * 1024 * 1024:
+                self._size *= 2
+                self._buf = ctypes.create_string_buffer(self._size)
+                continue
+            raise OSError(f"NtQuerySystemInformation 失败: 0x{status:08X}")
+
+    def sample(self) -> List[Dict[str, Any]]:
+        self._query()
+        base = ctypes.addressof(self._buf)
+        now = time.time()
+        dt = max(0.05, now - self._last_ts) if self._last_ts else 0.0
+        self._last_ts = now
+
+        rows: List[Dict[str, Any]] = []
+        prev: Dict[int, Tuple[float, float]] = {}
+        offset = 0
+        while True:
+            p = _SYSTEM_PROCESS_INFORMATION.from_address(base + offset)
+            pid = int(p.UniqueProcessId or 0)
+            created = (p.CreateTime / 1e7 - self._EPOCH_DIFF) if p.CreateTime else 0.0
+            cpu_total = float(p.UserTime + p.KernelTime)  # 100ns
+            name = ""
+            if p.ImageName.Length and p.ImageName.Buffer:
+                try:
+                    name = ctypes.wstring_at(p.ImageName.Buffer, p.ImageName.Length // 2)
+                except (OSError, ValueError):
+                    name = ""
+            cpu = 0.0
+            old = self._prev.get(pid)
+            if old and dt > 0 and abs(old[1] - created) < 1.0:  # 同一进程，防 PID 复用
+                cpu = max(0.0, min((cpu_total - old[0]) / 1e7 / dt * 100.0, CORES * 100.0))
+            prev[pid] = (cpu_total, created)
+            rows.append({
+                "pid": pid,
+                "name": name,
+                "cpu": round(cpu, 2),
+                "mem": int(p.WorkingSetSize),
+                "threads": int(p.NumberOfThreads),
+                "session": int(p.SessionId),
+                "started": created,
+                "status": "",
+            })
+            if not p.NextEntryOffset:
+                break
+            offset += p.NextEntryOffset
+        self._prev = prev
+        return rows
+
+
+# --------------------------------------------------------------------------- #
+# 慢操作解耦：路径/账户补全、端口扫描
+# --------------------------------------------------------------------------- #
+class Enricher(threading.Thread):
+    """在独立线程里补全 exe / username，主采样循环永远不被它阻塞。"""
+
+    def __init__(self) -> None:
+        super().__init__(name="pulse-enricher", daemon=True)
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._pending: List[int] = []
+        self._pending_set: Set[int] = set()
+        self._cache: Dict[int, Dict[str, str]] = {}
+
+    def request(self, pid: int) -> None:
+        with self._lock:
+            if pid in self._cache or pid in self._pending_set:
+                return
+            self._pending_set.add(pid)
+            self._pending.append(pid)
+        self._wake.set()
+
+    def get(self, pid: int) -> Optional[Dict[str, str]]:
+        with self._lock:
+            return self._cache.get(pid)
+
+    def prune(self, alive: Set[int]) -> None:
+        with self._lock:
+            for pid in list(self._cache):
+                if pid not in alive:
+                    self._cache.pop(pid, None)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                batch = self._pending[:32]
+                del self._pending[:32]
+                for pid in batch:
+                    self._pending_set.discard(pid)
+            if not batch:
+                self._wake.wait(0.5)
+                self._wake.clear()
+                continue
+            for pid in batch:
+                info = {"exe": "", "username": ""}
+                try:
+                    proc = psutil.Process(pid)
+                    info["exe"] = proc.exe() or ""
+                    info["username"] = proc.username() or ""
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    pass
+                with self._lock:
+                    self._cache[pid] = info
+            time.sleep(0.05)
+
+
+class PortScanner(threading.Thread):
+    """端口到进程的映射变化慢，15 秒刷一次，且不占用采样主循环。"""
+
+    def __init__(self) -> None:
+        super().__init__(name="pulse-ports", daemon=True)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._ports: Dict[int, List[int]] = {}
+
+    def snapshot(self) -> Dict[int, List[int]]:
+        with self._lock:
+            return self._ports
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            mapping: Dict[int, List[int]] = {}
+            try:
+                for conn in psutil.net_connections(kind="inet"):
+                    if conn.status != psutil.CONN_LISTEN or conn.pid is None:
+                        continue
+                    try:
+                        port = conn.laddr.port
+                    except (AttributeError, IndexError):
+                        continue
+                    mapping.setdefault(conn.pid, [])
+                    if port not in mapping[conn.pid]:
+                        mapping[conn.pid].append(port)
+                for ports in mapping.values():
+                    ports.sort()
+            except (psutil.AccessDenied, PermissionError):
+                pass
+            except Exception:
+                pass
+            with self._lock:
+                self._ports = mapping
+            self._stop.wait(15)
+
+
+# --------------------------------------------------------------------------- #
+# 采样线程
+# --------------------------------------------------------------------------- #
 class Sampler(threading.Thread):
-    """后台线程：定时采样，保存最新快照 + 系统级历史 + 告警事件。"""
-
     def __init__(self, store: ConfigStore):
         super().__init__(name="pulse-sampler", daemon=True)
         self.store = store
@@ -170,94 +434,94 @@ class Sampler(threading.Thread):
         self._lock = threading.Lock()
         self._snapshot: Optional[Dict[str, Any]] = None
         self._version = 0
-        self._history = collections.deque(maxlen=120)
-        self._events: collections.deque = collections.deque(maxlen=120)
+        self._sys_hist: collections.deque = collections.deque(maxlen=180)
+        self._svc_hist: Dict[str, collections.deque] = {}
+        self._events: collections.deque = collections.deque(maxlen=200)
         self._event_seq = 0
         self._notify_at: Dict[str, float] = {}
         self._active: Dict[str, str] = {}
-        self._ports: Dict[int, List[int]] = {}
-        self._ports_at = 0.0
+        self._above_since: Dict[str, float] = {}
+        self._life: Dict[str, Tuple[Set[int], bool]] = {}
+        self._svc_seen: Dict[str, float] = {}
+        self._proc_rows: Dict[str, List[Dict[str, Any]]] = {}
         self._prev_net: Optional[Tuple[float, int, int]] = None
         self._boot = psutil.boot_time()
+        self._error: str = ""
+
+        self.enricher = Enricher()
+        self.ports = PortScanner()
+        # 平台采集源
+        if IS_WINDOWS:
+            try:
+                self.source: BaseSource = WinProcessSource()
+            except Exception as exc:
+                print(f"[pulse] 快速采集不可用，回退 psutil: {exc}")
+                self.source = PsutilSource()
+        else:
+            self.source = PsutilSource()
 
     # ---------------- 生命周期 ----------------
+    def start_workers(self) -> None:
+        if not self.enricher.is_alive():
+            self.enricher.start()
+        if not self.ports.is_alive():
+            self.ports.start()
+        if not self.is_alive():
+            self.start()
+
     def stop(self) -> None:
         self._stop.set()
+        self.enricher.stop()
+        self.ports.stop()
 
     def run(self) -> None:
-        # 预热：cpu_percent 首次调用只能建立基线
-        psutil.cpu_percent(interval=None)
-        for proc in psutil.process_iter():
-            try:
-                proc.cpu_percent(None)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        self._stop.wait(1.0)
         while not self._stop.is_set():
-            started = time.time()
+            started = time.perf_counter()
             try:
                 snap = self._collect()
+                snap["cost_ms"] = round((time.perf_counter() - started) * 1000, 1)
                 with self._lock:
                     self._snapshot = snap
                     self._version += 1
-                    self._history.append(snap["system"]["cpu"])
-            except Exception as exc:  # 单次采样失败不应拖垮整个线程
+            except Exception as exc:
+                self._error = repr(exc)
                 print(f"[pulse] 采样异常: {exc!r}")
             interval = float(self.store.data.get("interval", 2.0))
-            self._stop.wait(max(0.4, interval - (time.time() - started)))
+            cost = time.perf_counter() - started
+            self._stop.wait(max(0.2, interval - cost))
 
-    # ---------------- 对外读取 ----------------
     def snapshot(self) -> Tuple[Optional[Dict[str, Any]], int]:
         with self._lock:
             return self._snapshot, self._version
 
-    def history(self) -> List[float]:
+    def history(self, name: str, limit: int = 180) -> List[List[float]]:
         with self._lock:
-            return list(self._history)
+            if name in ("__system__", "system", ""):
+                return [list(p) for p in list(self._sys_hist)[-limit:]]
+            dq = self._svc_hist.get(name)
+            return [list(p) for p in list(dq)[-limit:]] if dq else []
+
+    def processes(self, name: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._proc_rows.get(name, [])]
 
     # ---------------- 采集 ----------------
-    def _listen_ports(self) -> Dict[int, List[int]]:
-        now = time.time()
-        if now - self._ports_at < 10:  # 端口信息变化慢，10 秒刷一次就够
-            return self._ports
-        mapping: Dict[int, List[int]] = {}
-        try:
-            for conn in psutil.net_connections(kind="inet"):
-                if conn.status != psutil.CONN_LISTEN or conn.pid is None:
-                    continue
-                try:
-                    port = conn.laddr.port
-                except (AttributeError, IndexError):
-                    continue
-                mapping.setdefault(conn.pid, [])
-                if port not in mapping[conn.pid]:
-                    mapping[conn.pid].append(port)
-        except (psutil.AccessDenied, PermissionError):
-            pass
-        except Exception:
-            pass
-        for ports in mapping.values():
-            ports.sort()
-        self._ports = mapping
-        self._ports_at = now
-        return mapping
-
     def _collect(self) -> Dict[str, Any]:
         cfg = self.store.data
         exclude = cfg.get("exclude", [])
-        ports = self._listen_ports()
+        now = time.time()
+        rows = self.source.sample()
+        ports = self.ports.snapshot()
 
         vm = psutil.virtual_memory()
         sm = psutil.swap_memory()
-        root = os.path.splitdrive(str(BASE_DIR))[0] + os.sep if os.name == "nt" else "/"
+        root = os.path.splitdrive(str(BASE_DIR))[0] + os.sep if IS_WINDOWS else "/"
         try:
             disk = psutil.disk_usage(root)
         except OSError:
             disk = psutil.disk_usage(".")
 
-        # 网络速率
         net = psutil.net_io_counters()
-        now = time.time()
         sent_rate = recv_rate = 0.0
         if self._prev_net:
             prev_t, prev_sent, prev_recv = self._prev_net
@@ -266,102 +530,94 @@ class Sampler(threading.Thread):
             recv_rate = max(0.0, (net.bytes_recv - prev_recv) / dt)
         self._prev_net = (now, net.bytes_sent, net.bytes_recv)
 
-        procs: List[Dict[str, Any]] = []
         groups: Dict[str, Dict[str, Any]] = {}
+        proc_rows: Dict[str, List[Dict[str, Any]]] = {}
         thread_total = 0
+        alive_pids: Set[int] = set()
 
-        # 注意：这里不采集 cmdline —— 逐个读命令行在 Windows 上很慢，
-        # 详情接口里按需读取即可。
-        attrs = [
-            "pid", "name", "username", "status", "create_time",
-            "memory_info", "cpu_percent", "num_threads", "exe",
-        ]
-        for proc in psutil.process_iter(attrs, ad_value=None):
-            info = proc.info
-            pid = info.get("pid")
-            name = info.get("name") or "unknown"
+        for row in rows:
+            pid = row["pid"]
+            name = row["name"] or "unknown"
             if pid in (0, 4) or name in exclude:
                 continue
-            try:
-                rss = int(info["memory_info"].rss) if info.get("memory_info") else 0
-            except (AttributeError, TypeError):
-                rss = 0
-            if rss <= 0 and info.get("status") in (psutil.STATUS_ZOMBIE,):
+            mem_bytes = row["mem"]
+            if mem_bytes <= 0 and not row["threads"]:
                 continue
-            raw_cpu = float(info.get("cpu_percent") or 0.0)
-            # 以「单核百分比」为准：100% = 占满一个核心，多线程服务可超过 100%
-            # 这样同一套阈值在 8 核 / 64 核机器上的含义一致
-            cpu = round(raw_cpu, 2)
-            mem_mb = round(rss / 1024 / 1024, 1)
-            username = info.get("username") or ""
-            exe = info.get("exe")
-            threads = int(info.get("num_threads") or 0)
-            thread_total += threads
-            row = {
-                "pid": pid,
-                "name": name,
-                "cpu": cpu,
-                "mem_mb": mem_mb,
-                "mem_percent": round(rss / vm.total * 100, 2) if vm.total else 0,
-                "status": info.get("status") or "",
-                "username": username,
-                "threads": threads,
-                "started": info.get("create_time") or 0,
-                "ports": ports.get(pid, []),
-                "exe": exe or "",
-                "system": _is_system_name(exclude, name, exe)
-                or username.lower() in SYSTEM_USERS,
-            }
-            procs.append(row)
+            alive_pids.add(pid)
+            info = self.enricher.get(pid)
+            if info is None:
+                self.enricher.request(pid)
+                exe = username = ""
+            else:
+                exe = info["exe"]
+                username = info["username"]
 
-            g = groups.setdefault(
-                name,
-                {
-                    "name": name,
-                    "count": 0,
-                    "cpu": 0.0,
-                    "mem_mb": 0.0,
-                    "pids": [],
-                    "ports": [],
-                    "threads": 0,
-                    "status": row["status"],
-                    "username": username,
-                    "exe": exe or "",
-                    "system": row["system"],
-                    "oldest_start": row["started"] or now,
-                },
+            system = (
+                row["session"] == 0
+                or username.lower() in SYSTEM_USERS
+                or (bool(exe) and (exe.lower().startswith("c:\\windows")
+                                   or exe.startswith("/usr/sbin") or exe.startswith("/sbin")))
             )
+            mem_mb = round(mem_bytes / 1048576, 1)
+            thread_total += row["threads"]
+            detail = {
+                "pid": pid,
+                "cpu": row["cpu"],
+                "mem_mb": mem_mb,
+                "threads": row["threads"],
+                "session": row["session"],
+                "started": row["started"],
+                "status": row["status"],
+                "exe": exe,
+                "ports": ports.get(pid, []),
+            }
+            proc_rows.setdefault(name, []).append(detail)
+
+            g = groups.get(name)
+            if g is None:
+                g = groups[name] = {
+                    "name": name, "count": 0, "cpu": 0.0, "mem_mb": 0.0,
+                    "threads": 0, "pids": [], "ports": [], "username": username,
+                    "exe": exe, "system": system, "oldest_start": row["started"] or now,
+                }
             g["count"] += 1
-            g["cpu"] += cpu
+            g["cpu"] += row["cpu"]
             g["mem_mb"] += mem_mb
-            g["threads"] += threads
+            g["threads"] += row["threads"]
             g["pids"].append(pid)
-            for p in row["ports"]:
+            for p in ports.get(pid, ()):
                 if p not in g["ports"]:
                     g["ports"].append(p)
             if row["started"] and (not g["oldest_start"] or row["started"] < g["oldest_start"]):
                 g["oldest_start"] = row["started"]
-            if not g["exe"] and row["exe"]:
-                g["exe"] = row["exe"]
-            if g["username"] and g["username"] != username:
+            g["system"] = g["system"] and system
+            if not g["username"] and username:
+                g["username"] = username
+            if g["username"] and username and g["username"] != username:
                 g["username"] = "多个账户"
-            g["system"] = g["system"] and row["system"]
+            if not g["exe"] and exe:
+                g["exe"] = exe
 
         watch_map = {w["name"]: w for w in cfg.get("watch", [])}
         services = list(groups.values())
         for s in services:
             s["cpu"] = round(s["cpu"], 2)
             s["mem_mb"] = round(s["mem_mb"], 1)
-            s["ports"].sort()
+            s["mem_percent"] = round(s["mem_mb"] * 1048576 / vm.total * 100, 2) if vm.total else 0
             s["pids"].sort()
+            s["ports"].sort()
             s["watched"] = s["name"] in watch_map
+            w = watch_map.get(s["name"], {})
             s["thresholds"] = {
-                "cpu": float(watch_map.get(s["name"], {}).get("cpu", cfg["thresholds"]["service_cpu"])),
-                "mem_mb": float(watch_map.get(s["name"], {}).get("mem_mb", cfg["thresholds"]["service_mem_mb"])),
+                "cpu": float(w.get("cpu", cfg["thresholds"]["service_cpu"])),
+                "mem_mb": float(w.get("mem_mb", cfg["thresholds"]["service_mem_mb"])),
             }
         services.sort(key=lambda x: (-x["mem_mb"], -x["cpu"]))
 
-        # 整机信息
+        for rows_list in proc_rows.values():
+            rows_list.sort(key=lambda r: -r["mem_mb"])
+
+        # 系统整体
         try:
             load = [round(x, 2) for x in psutil.getloadavg()]
         except (AttributeError, OSError):
@@ -369,32 +625,15 @@ class Sampler(threading.Thread):
         system = {
             "cpu": round(psutil.cpu_percent(interval=None), 2),
             "per_core": [round(x, 1) for x in psutil.cpu_percent(percpu=True, interval=None)],
-            "mem": {
-                "total": vm.total,
-                "used": vm.total - vm.available,
-                "available": vm.available,
-                "percent": round(vm.percent, 1),
-            },
-            "swap": {
-                "total": sm.total,
-                "used": sm.used,
-                "percent": round(sm.percent, 1),
-            },
-            "disk": {
-                "mount": root,
-                "total": disk.total,
-                "used": disk.used,
-                "free": disk.free,
-                "percent": round(disk.percent, 1),
-            },
-            "net": {
-                "sent_rate": round(sent_rate),
-                "recv_rate": round(recv_rate),
-                "sent_total": net.bytes_sent,
-                "recv_total": net.bytes_recv,
-            },
+            "mem": {"total": vm.total, "used": vm.total - vm.available,
+                    "available": vm.available, "percent": round(vm.percent, 1)},
+            "swap": {"total": sm.total, "used": sm.used, "percent": round(sm.percent, 1)},
+            "disk": {"mount": root, "total": disk.total, "used": disk.used,
+                     "free": disk.free, "percent": round(disk.percent, 1)},
+            "net": {"sent_rate": round(sent_rate), "recv_rate": round(recv_rate),
+                    "sent_total": net.bytes_sent, "recv_total": net.bytes_recv},
             "load": load,
-            "proc_count": len(procs),
+            "proc_count": len(alive_pids),
             "thread_count": thread_total,
         }
         host = {
@@ -407,11 +646,30 @@ class Sampler(threading.Thread):
             "platform": platform.platform(),
         }
 
-        alerts, events = self._evaluate(system, services, cfg)
+        # 历史
         with self._lock:
-            history = list(self._history) + [system["cpu"]]
-            events_all = list(self._events)
-        snap = {
+            self._sys_hist.append([now, system["cpu"], system["mem"]["percent"],
+                                   system["net"]["recv_rate"] / 1024])
+            for s in services:
+                dq = self._svc_hist.get(s["name"])
+                if dq is None:
+                    dq = self._svc_hist[s["name"]] = collections.deque(maxlen=180)
+                dq.append([now, s["cpu"], s["mem_mb"]])
+                self._svc_seen[s["name"]] = now
+            self._proc_rows = proc_rows
+
+        alerts, events = self._evaluate(system, services, cfg)
+        if len(self._svc_seen) > 400:  # 清理长时间没出现的服务历史
+            with self._lock:
+                for name, seen in list(self._svc_seen.items()):
+                    if now - seen > 900 and name not in groups:
+                        self._svc_seen.pop(name, None)
+                        self._svc_hist.pop(name, None)
+
+        if int(now) % 60 == 0:
+            self.enricher.prune(alive_pids)
+
+        return {
             "ts": now,
             "time": time.strftime("%H:%M:%S", time.localtime(now)),
             "interval": cfg["interval"],
@@ -420,43 +678,62 @@ class Sampler(threading.Thread):
             "services": services,
             "alerts": alerts,
             "events": events,
-            "history": history[-120:],
             "thresholds": cfg["thresholds"],
             "watch": cfg.get("watch", []),
+            "mute_until": cfg.get("mute_until", 0),
+            "source": self.source.kind,
+            "error": self._error,
         }
-        return snap
 
     # ---------------- 告警 ----------------
-    def _evaluate(
-        self, system: Dict[str, Any], services: List[Dict[str, Any]], cfg: Dict[str, Any]
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    @staticmethod
+    def _num(v: float) -> str:
+        return f"{v:.1f}".rstrip("0").rstrip(".")
+
+    def _emit(self, key: str, level: str, title: str, message: str,
+              value: float, threshold: float) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            self._event_seq += 1
+            event = {
+                "id": self._event_seq, "key": key, "level": level, "title": title,
+                "message": message, "value": round(value, 1), "threshold": threshold,
+                "ts": time.time(), "time": time.strftime("%H:%M:%S"),
+            }
+            self._events.append(event)
+            return event
+
+    def _evaluate(self, system: Dict[str, Any], services: List[Dict[str, Any]],
+                  cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         th = cfg["thresholds"]
         now = time.time()
+        sustain = float(th.get("sustain_seconds", 0) or 0)
         active: List[Dict[str, Any]] = []
-        fresh_events: List[Dict[str, Any]] = []
-
-        def num(v: float) -> str:
-            return f"{v:.1f}".rstrip("0").rstrip(".")
+        seen_keys: Set[str] = set()
 
         def check(key: str, title: str, value: float, threshold: float, unit: str) -> None:
             if threshold <= 0:
                 return
+            seen_keys.add(key)
             if value <= threshold:
+                self._above_since.pop(key, None)
                 if self._active.pop(key, None) is not None:
-                    self._emit(fresh_events, key, "ok", title,
-                               f"{title}已恢复（{num(value)}{unit} ≤ {num(threshold)}{unit}）",
+                    self._emit(key, "ok", title,
+                               f"{title}已恢复（{self._num(value)}{unit} ≤ {self._num(threshold)}{unit}）",
                                value, threshold)
                 return
+            since = self._above_since.setdefault(key, now)
+            if sustain and now - since < sustain:
+                return  # 还没连续超标够时长，先不报，避免抖动误报
             level = "critical" if value > threshold * 1.25 else "warn"
-            msg = f"{title}：{num(value)}{unit}，超过阈值 {num(threshold)}{unit}"
-            active.append({"key": key, "title": title, "level": level,
-                           "value": round(value, 1), "threshold": threshold,
-                           "message": msg, "ts": now})
+            msg = f"{title}：{self._num(value)}{unit}，超过阈值 {self._num(threshold)}{unit}"
+            active.append({"key": key, "title": title, "level": level, "value": round(value, 1),
+                           "threshold": threshold, "message": msg, "ts": now,
+                           "muted": now < float(cfg.get("mute_until", 0) or 0)})
             is_new = key not in self._active
             last = self._notify_at.get(key, 0.0)
-            if is_new or now - last >= int(cfg.get("cooldown", 60)):
+            if (is_new or now - last >= int(cfg.get("cooldown", 60))) and now >= float(cfg.get("mute_until", 0) or 0):
                 self._notify_at[key] = now
-                self._emit(fresh_events, key, level, title, msg, value, threshold)
+                self._emit(key, level, title, msg, value, threshold)
             self._active[key] = level
 
         check("system_cpu", "系统 CPU 使用率", system["cpu"], th["system_cpu"], "%")
@@ -471,34 +748,49 @@ class Sampler(threading.Thread):
             check(f"svc:{s['name']}:mem", f"{s['name']} 内存", s["mem_mb"],
                   s["thresholds"]["mem_mb"], "MB")
 
-        # 清理已不存在的服务告警状态
-        alive = {a["key"] for a in active}
-        for key in list(self._active.keys()):
-            if key not in alive:
+        # 监控名单里的服务：重启 / 退出检测
+        def notify_life(svc_name: str) -> bool:
+            if now < float(cfg.get("mute_until", 0) or 0):
+                return False
+            if now - self._notify_at.get(f"life:{svc_name}", 0.0) <= 30:
+                return False
+            self._notify_at[f"life:{svc_name}"] = now
+            return True
+
+        names_now: Set[str] = set()
+        for s in services:
+            names_now.add(s["name"])
+            prev = self._life.get(s["name"])
+            prev_pids, was_watched = prev if prev else (set(), False)
+            now_pids = set(s["pids"])
+            if s["watched"] and was_watched:
+                new_pids = now_pids - prev_pids
+                gone = prev_pids - now_pids
+                if new_pids and gone and notify_life(s["name"]):
+                    self._emit(f"life:{s['name']}", "info", f"{s['name']} 可能已重启",
+                               f"新实例 {len(new_pids)} 个、退出 {len(gone)} 个", len(new_pids), 0)
+            self._life[s["name"]] = (now_pids, bool(s["watched"]))
+
+        # 整个服务消失（最后一个实例也退出了）：上面的循环看不到它，需要单独判断
+        for svc_name, (prev_pids, was_watched) in list(self._life.items()):
+            if svc_name in names_now:
+                continue
+            if was_watched and prev_pids and notify_life(svc_name):
+                self._emit(f"life:{svc_name}", "warn", f"{svc_name} 已退出",
+                           f"服务 {svc_name} 的所有实例已消失", 0, 0)
+            self._life.pop(svc_name, None)
+            self._notify_at.pop(f"life:{svc_name}", None)
+
+        # 清理消失的告警状态
+        for key in list(self._active):
+            if key not in seen_keys:
                 self._active.pop(key, None)
+                self._above_since.pop(key, None)
                 self._notify_at.pop(key, None)
 
         with self._lock:
             recent = list(self._events)[-40:]
         return active, recent
-
-    def _emit(self, sink: List[Dict[str, Any]], key: str, level: str,
-              title: str, message: str, value: float, threshold: float) -> None:
-        with self._lock:
-            self._event_seq += 1
-            event = {
-                "id": self._event_seq,
-                "key": key,
-                "level": level,
-                "title": title,
-                "message": message,
-                "value": round(value, 1),
-                "threshold": threshold,
-                "ts": time.time(),
-                "time": time.strftime("%H:%M:%S", time.localtime()),
-            }
-            self._events.append(event)
-        sink.append(event)
 
 
 SAMPLER = Sampler(CONFIG)
@@ -509,16 +801,15 @@ SAMPLER = Sampler(CONFIG)
 # --------------------------------------------------------------------------- #
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    if not SAMPLER.is_alive():
-        SAMPLER.start()
-    print(f"[pulse] 监控已启动 -> http://{HOST}:{PORT}")
+    SAMPLER.start_workers()
+    print(f"[pulse] 监控已启动 -> http://{HOST}:{PORT}  采集源={SAMPLER.source.kind}")
     try:
         yield
     finally:
         SAMPLER.stop()
 
 
-app = FastAPI(title="Pulse 服务监控", version="1.0.0", docs_url="/api/docs", lifespan=lifespan)
+app = FastAPI(title="Pulse 服务监控", version="1.1.0", docs_url="/api/docs", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -533,7 +824,8 @@ async def token_guard(request: Request, call_next):
 @app.get("/api/health")
 async def health() -> Dict[str, Any]:
     snap, version = SAMPLER.snapshot()
-    return {"ok": True, "version": version, "has_data": snap is not None}
+    return {"ok": True, "version": version, "has_data": snap is not None,
+            "source": SAMPLER.source.kind, "error": SAMPLER._error}
 
 
 @app.get("/api/snapshot")
@@ -549,25 +841,43 @@ async def stream(request: Request) -> StreamingResponse:
     async def gen():
         yield "retry: 2000\n\n"
         last = -1
+        idle = 0.0
         while True:
             if await request.is_disconnected():
                 break
             snap, version = SAMPLER.snapshot()
             if snap is not None and version != last:
                 last = version
-                payload = json.dumps(snap, ensure_ascii=False)
-                yield f"data: {payload}\n\n"
-            await asyncio.sleep(0.35)
+                idle = 0.0
+                yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
+            else:
+                idle += 0.4
+                if idle > 15:  # 心跳，防止代理掐断空闲连接
+                    idle = 0.0
+                    yield ": ping\n\n"
+            await asyncio.sleep(0.4)
 
     return StreamingResponse(
-        gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive",
+                 "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/api/history")
+async def history(name: str = "__system__", limit: int = 180) -> Dict[str, Any]:
+    return {"name": name, "points": SAMPLER.history(name, max(1, min(180, limit)))}
+
+
+@app.get("/api/service")
+async def service_detail(name: str) -> Dict[str, Any]:
+    snap, _ = SAMPLER.snapshot()
+    if snap is None:
+        raise HTTPException(status_code=503, detail="数据尚未就绪")
+    svc = next((s for s in snap["services"] if s["name"] == name), None)
+    if not svc:
+        raise HTTPException(status_code=404, detail="未找到该服务")
+    return {"service": svc, "processes": SAMPLER.processes(name)}
 
 
 @app.get("/api/config")
@@ -603,47 +913,12 @@ async def remove_watch(name: str) -> Dict[str, Any]:
     return {"ok": True, "watch": CONFIG.data["watch"]}
 
 
-@app.get("/api/service")
-async def service_detail(name: str) -> Dict[str, Any]:
-    snap, _ = SAMPLER.snapshot()
-    if snap is None:
-        raise HTTPException(status_code=503, detail="数据尚未就绪")
-    svc = next((s for s in snap["services"] if s["name"] == name), None)
-    if not svc:
-        raise HTTPException(status_code=404, detail="未找到该服务")
-    # 先整体取一次基线，短暂间隔后再读，才能得到真实的瞬时 CPU
-    handles = []
-    for pid in svc["pids"]:
-        try:
-            p = psutil.Process(pid)
-            p.cpu_percent(None)
-            handles.append(p)
-        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-            continue
-    await asyncio.sleep(0.15)
-
-    details = []
-    for p in handles:
-        pid = p.pid
-        try:
-            with p.oneshot():
-                details.append({
-                    "pid": pid,
-                    "cpu": round(p.cpu_percent(None) or 0, 2),
-                    "mem_mb": round(p.memory_info().rss / 1024 / 1024, 1),
-                    "status": p.status(),
-                    "threads": p.num_threads(),
-                    "create_time": p.create_time(),
-                    "username": p.username(),
-                    "exe": p.exe(),
-                    "cwd": p.cwd(),
-                    "cmdline": " ".join(p.cmdline())[:600],
-                    "ports": SAMPLER._ports.get(pid, []),
-                })
-        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-            continue
-    details.sort(key=lambda x: -x["mem_mb"])
-    return {"service": svc, "processes": details}
+@app.post("/api/mute")
+async def mute(payload: Dict[str, Any]) -> Dict[str, Any]:
+    minutes = float(payload.get("minutes", 0) or 0)
+    until = time.time() + minutes * 60 if minutes > 0 else 0.0
+    CONFIG.update({"mute_until": until})
+    return {"ok": True, "mute_until": until}
 
 
 # --------------------------------------------------------------------------- #
@@ -683,14 +958,8 @@ def main() -> None:
     if args.open:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
 
-    uvicorn.run(
-        "app:app" if args.reload else app,
-        host=args.host,
-        port=args.port,
-        reload=args.reload,
-        log_level="info",
-        access_log=False,
-    )
+    uvicorn.run("app:app" if args.reload else app, host=args.host, port=args.port,
+                reload=args.reload, log_level="info", access_log=False)
 
 
 if __name__ == "__main__":

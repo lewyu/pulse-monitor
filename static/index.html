@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,55 +8,133 @@
 <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
+
+<!-- 图标库 -->
+<svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true">
+  <symbol id="i-pulse" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M2 12h4l2.5-7 4 14 2.5-7H22" />
+  </symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="7" y="7" width="10" height="10" rx="2.5" />
+    <path d="M10 3v2M14 3v2M10 19v2M14 19v2M3 10h2M3 14h2M19 10h2M19 14h2" />
+  </symbol>
+  <symbol id="i-mem" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="8" width="18" height="8" rx="2" />
+    <path d="M7 16v3M12 16v3M17 16v3M7 8V5M12 8V5M17 8V5" />
+  </symbol>
+  <symbol id="i-disk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="4" width="18" height="7" rx="2" />
+    <rect x="3" y="13" width="18" height="7" rx="2" />
+    <path d="M7 7.5h.01M7 16.5h.01" />
+  </symbol>
+  <symbol id="i-net" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 20V6m0 0L4 10m4-4l4 4" />
+    <path d="M16 4v14m0 0l4-4m-4 4l-4-4" />
+  </symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M18 8a6 6 0 1 0-12 0c0 6.5-2.5 8.5-2.5 8.5h17S18 14.5 18 8" />
+    <path d="M13.7 20.5a2 2 0 0 1-3.4 0" />
+  </symbol>
+  <symbol id="i-bell-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M18 8a6 6 0 0 0-9.3-5.2M6 8c0 6.5-2.5 8.5-2.5 8.5h13" />
+    <path d="M13.7 20.5a2 2 0 0 1-3.4 0M3 3l18 18" />
+  </symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+  </symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
+  </symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="3" />
+    <path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3 1a7 7 0 0 0-2-1.2L14.2 3H9.8l-.4 2.5a7 7 0 0 0-2 1.2l-2.3-1-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 2 1.2l.4 2.5h4.4l.4-2.5a7 7 0 0 0 2-1.2l2.3 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z" />
+  </symbol>
+  <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+    <circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" />
+  </symbol>
+  <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3v11m0 0l4-4m-4 4l-4-4" /><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+  </symbol>
+  <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <path d="M6 6l12 12M18 6L6 18" />
+  </symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3.5L2.5 20h19L12 3.5z" /><path d="M12 9.5v4.5M12 17.2h.01" />
+  </symbol>
+  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="9" /><path d="M8 12.4l2.6 2.6L16 9.6" />
+  </symbol>
+  <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="12" cy="12" r="9" /><path d="M12 11v5.5M12 7.8h.01" />
+  </symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M20 11a8 8 0 1 0-2.3 6.3" /><path d="M20 4.5V11h-6.5" />
+  </symbol>
+</svg>
+
 <header class="topbar">
   <div class="brand">
-    <div class="logo">P</div>
+    <div class="logo"><svg class="ico"><use href="#i-pulse" /></svg></div>
     <div class="brand-text">
-      <h1>Pulse <span>服务监控</span></h1>
+      <h1>Pulse<span>服务监控</span></h1>
       <p class="sub" id="hostLine">正在连接采集器…</p>
     </div>
   </div>
   <div class="top-actions">
     <span class="pill" id="connPill"><i class="dot"></i><span id="connText">连接中</span></span>
-    <label class="field-inline">
-      <span>间隔</span>
-      <select id="intervalSel" class="select">
-        <option value="1">1s</option>
-        <option value="2" selected>2s</option>
-        <option value="3">3s</option>
-        <option value="5">5s</option>
-        <option value="10">10s</option>
-      </select>
-    </label>
-    <button class="btn ghost" id="settingsBtn">阈值设置</button>
+    <div class="mute-wrap">
+      <button class="icon-btn" id="muteBtn" title="静音告警（M）"><svg class="ico"><use href="#i-bell" /></svg></button>
+      <div class="menu hidden" id="muteMenu">
+        <p class="menu-title">静音告警</p>
+        <button data-mute="15">15 分钟</button>
+        <button data-mute="30">30 分钟</button>
+        <button data-mute="60">1 小时</button>
+        <button data-mute="0" class="danger">取消静音</button>
+      </div>
+    </div>
+    <button class="icon-btn" id="themeBtn" title="切换主题（T）"><svg class="ico"><use href="#i-sun" /></svg></button>
+    <button class="btn ghost" id="settingsBtn"><svg class="ico"><use href="#i-settings" /></svg>设置</button>
   </div>
 </header>
 
 <main>
-  <!-- 概览卡片 -->
+  <section class="statbar">
+    <div class="stat"><span>服务</span><b id="statSvc">—</b></div>
+    <div class="stat"><span>进程</span><b id="statProc">—</b></div>
+    <div class="stat"><span>线程</span><b id="statThread">—</b></div>
+    <div class="stat"><span>监控中</span><b id="statWatch">—</b></div>
+    <div class="stat"><span>告警</span><b id="statAlert">—</b></div>
+    <div class="stat"><span>采集耗时</span><b id="statCost">—</b></div>
+    <div class="stat right"><span>已运行</span><b id="statUptime">—</b></div>
+  </section>
+
   <section class="kpis">
     <article class="card">
-      <div class="card-head">
+      <div class="card-top">
+        <span class="ico-chip cpu"><svg class="ico"><use href="#i-cpu" /></svg></span>
         <span class="card-title">CPU 使用率</span>
         <span class="card-sub" id="coreCount">—</span>
       </div>
       <div class="metric"><strong id="kpiCpu">—</strong><em>%</em></div>
-      <canvas class="spark" id="sparkCpu" height="46"></canvas>
+      <canvas class="spark" id="sparkCpu"></canvas>
       <div class="cores" id="coresStrip"></div>
     </article>
 
     <article class="card">
-      <div class="card-head">
+      <div class="card-top">
+        <span class="ico-chip mem"><svg class="ico"><use href="#i-mem" /></svg></span>
         <span class="card-title">内存</span>
         <span class="card-sub" id="memSub">—</span>
       </div>
       <div class="metric"><strong id="kpiMem">—</strong><em>%</em></div>
       <div class="bar"><span id="memBar"></span></div>
-      <canvas class="spark" id="sparkMem" height="46"></canvas>
+      <canvas class="spark" id="sparkMem"></canvas>
     </article>
 
     <article class="card">
-      <div class="card-head">
+      <div class="card-top">
+        <span class="ico-chip disk"><svg class="ico"><use href="#i-disk" /></svg></span>
         <span class="card-title">磁盘</span>
         <span class="card-sub" id="diskMount">—</span>
       </div>
@@ -66,53 +144,36 @@
     </article>
 
     <article class="card">
-      <div class="card-head">
-        <span class="card-title">进程 / 线程</span>
+      <div class="card-top">
+        <span class="ico-chip net"><svg class="ico"><use href="#i-net" /></svg></span>
+        <span class="card-title">网络吞吐</span>
         <span class="card-sub">实时</span>
       </div>
-      <div class="metric"><strong id="kpiProc">—</strong><em>个进程</em></div>
-      <p class="card-foot" id="threadFoot">—</p>
-      <p class="card-foot" id="loadFoot">—</p>
-    </article>
-
-    <article class="card">
-      <div class="card-head">
-        <span class="card-title">网络吞吐</span>
-        <span class="card-sub">瞬时</span>
-      </div>
-      <div class="net-row"><span class="net-arrow down">↓</span><strong id="netDown">—</strong></div>
-      <div class="net-row"><span class="net-arrow up">↑</span><strong id="netUp">—</strong></div>
+      <div class="net-row"><span class="arrow down">↓</span><strong id="netDown">—</strong><span class="arrow up">↑</span><strong id="netUp">—</strong></div>
+      <canvas class="spark" id="sparkNet"></canvas>
       <p class="card-foot" id="netTotal">—</p>
     </article>
-
-    <article class="card">
-      <div class="card-head">
-        <span class="card-title">运行时长</span>
-        <span class="card-sub">本机</span>
-      </div>
-      <div class="metric small"><strong id="kpiUptime">—</strong></div>
-      <p class="card-foot" id="osFoot">—</p>
-      <p class="card-foot" id="updateFoot">—</p>
-    </article>
   </section>
 
-  <!-- 当前告警 -->
   <section class="alert-bar" id="alertBar">
-    <span class="alert-idle">指标正常，暂无告警</span>
+    <span class="alert-idle"><svg class="ico"><use href="#i-check" /></svg>指标正常，暂无告警</span>
   </section>
 
-  <!-- 主面板 -->
   <section class="panel">
     <div class="panel-head">
       <div class="tabs">
         <button class="tab active" data-tab="services">服务列表</button>
-        <button class="tab" data-tab="events">告警记录 <span class="badge-count" id="eventCount">0</span></button>
+        <button class="tab" data-tab="events">告警记录<span class="badge-count" id="eventCount">0</span></button>
       </div>
       <div class="panel-tools">
-        <input class="input" id="searchInput" type="search" placeholder="搜索服务名 / 端口 / PID" />
-        <label class="check"><input type="checkbox" id="showSystem" /> 显示系统进程</label>
-        <label class="check"><input type="checkbox" id="onlyWatched" /> 仅监控项</label>
-        <label class="check"><input type="checkbox" id="onlyPorts" /> 仅监听端口</label>
+        <label class="search">
+          <svg class="ico"><use href="#i-search" /></svg>
+          <input id="searchInput" type="search" placeholder="搜索服务 / 端口 / PID（按 / 聚焦）" />
+        </label>
+        <label class="check"><input type="checkbox" id="showSystem" /> 系统进程</label>
+        <label class="check"><input type="checkbox" id="onlyWatched" /> 仅监控</label>
+        <label class="check"><input type="checkbox" id="onlyPorts" /> 仅端口</label>
+        <button class="icon-btn sm" id="exportBtn" title="导出 CSV"><svg class="ico"><use href="#i-download" /></svg></button>
       </div>
     </div>
 
@@ -120,8 +181,8 @@
       <table class="table" id="svcTable">
         <thead>
           <tr>
-            <th class="col-name sortable" data-sort="name">服务名</th>
-            <th class="sortable" data-sort="cpu" title="相对单核百分比，100% = 占满 1 个核心">CPU</th>
+            <th class="sortable col-name" data-sort="name">服务名</th>
+            <th class="sortable" data-sort="cpu">CPU</th>
             <th class="sortable" data-sort="mem_mb">内存</th>
             <th>端口</th>
             <th class="sortable" data-sort="count">实例</th>
@@ -131,34 +192,44 @@
           </tr>
         </thead>
         <tbody id="svcBody">
-          <tr><td colspan="8" class="empty">正在采集数据…</td></tr>
+          <tr class="placeholder"><td colspan="8" class="empty">正在采集数据…</td></tr>
         </tbody>
       </table>
     </div>
 
     <div class="tab-body hidden" id="tabEvents">
-      <ul class="event-list" id="eventList">
-        <li class="empty">暂无告警记录</li>
-      </ul>
+      <ul class="event-list" id="eventList"><li class="empty">暂无告警记录</li></ul>
     </div>
   </section>
 
   <footer class="foot">
-    <span>Pulse Monitor · 数据来源 psutil · SSE 实时推送</span>
+    <span id="footLeft">Pulse Monitor</span>
     <span id="footRight">—</span>
   </footer>
 </main>
 
 <div class="toasts" id="toasts"></div>
 
-<!-- 设置弹窗 -->
+<!-- 设置 -->
 <div class="modal hidden" id="settingsModal">
   <div class="modal-card">
     <div class="modal-head">
-      <h2>阈值与推送设置</h2>
-      <button class="icon-btn" data-close>✕</button>
+      <h2>阈值与推送</h2>
+      <button class="icon-btn" data-close><svg class="ico"><use href="#i-x" /></svg></button>
     </div>
     <div class="modal-body">
+      <h3>采集</h3>
+      <div class="grid-3">
+        <label class="field"><span>采样间隔</span>
+          <select id="setInterval">
+            <option value="1">1 秒</option><option value="2">2 秒</option>
+            <option value="3">3 秒</option><option value="5">5 秒</option><option value="10">10 秒</option>
+          </select>
+        </label>
+        <label class="field"><span>持续超标才告警（秒）</span><input type="number" id="thSustain" min="0" max="600" step="1" /></label>
+        <label class="field"><span>重复推送间隔（秒）</span><input type="number" id="thCooldown" min="5" /></label>
+      </div>
+
       <h3>整机阈值</h3>
       <div class="grid-3">
         <label class="field"><span>CPU 使用率 (%)</span><input type="number" id="thSystemCpu" min="1" max="100" /></label>
@@ -167,21 +238,18 @@
       </div>
 
       <h3>单个服务默认阈值</h3>
-      <div class="grid-3">
-        <label class="field"><span>CPU (%)</span><input type="number" id="thSvcCpu" min="1" /></label>
+      <div class="grid-2">
+        <label class="field"><span>CPU (%) · 相对单核</span><input type="number" id="thSvcCpu" min="1" /></label>
         <label class="field"><span>内存 (MB)</span><input type="number" id="thSvcMem" min="1" /></label>
-        <label class="field"><span>重复推送间隔 (秒)</span><input type="number" id="thCooldown" min="5" /></label>
       </div>
 
-      <label class="check block"><input type="checkbox" id="thAlertAll" /> 对所有非系统服务启用默认阈值（关闭时只对「监控名单」生效）</label>
+      <label class="check block"><input type="checkbox" id="thAlertAll" /> 对所有非系统服务启用默认阈值（关闭时只对下方「监控名单」生效）</label>
       <label class="check block"><input type="checkbox" id="thHideSystem" /> 列表中默认隐藏系统进程</label>
-      <label class="check block"><input type="checkbox" id="thBrowserNotify" /> 允许浏览器系统通知（页面最小化时也能看到）</label>
+      <label class="check block"><input type="checkbox" id="thBrowserNotify" /> 允许浏览器系统通知（页面最小化也能看到）</label>
 
       <h3>监控名单 <span class="hint">留空则使用上面的默认阈值</span></h3>
-      <div class="watch-list" id="watchList">
-        <p class="empty small">还没有监控的服务，回列表点「监控」添加</p>
-      </div>
-      <p class="hint">提示：服务 CPU 为相对单核百分比（100% = 占满 1 个核心，多线程服务可超过 100%）；顶部 CPU 卡片是整机占比。</p>
+      <div class="watch-list" id="watchList"></div>
+      <p class="hint">服务 CPU 为相对单核百分比（100% = 占满 1 核，多线程可超过 100%）；顶部卡片是整机占比。</p>
     </div>
     <div class="modal-foot">
       <button class="btn ghost" data-close>取消</button>
@@ -190,16 +258,14 @@
   </div>
 </div>
 
-<!-- 服务详情弹窗 -->
+<!-- 服务详情 -->
 <div class="modal hidden" id="detailModal">
   <div class="modal-card wide">
     <div class="modal-head">
       <h2 id="detailTitle">服务详情</h2>
-      <button class="icon-btn" data-close>✕</button>
+      <button class="icon-btn" data-close><svg class="ico"><use href="#i-x" /></svg></button>
     </div>
-    <div class="modal-body" id="detailBody">
-      <p class="empty">加载中…</p>
-    </div>
+    <div class="modal-body" id="detailBody"><p class="empty">加载中…</p></div>
   </div>
 </div>
 
