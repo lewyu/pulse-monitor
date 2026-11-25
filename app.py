@@ -442,6 +442,10 @@ class Sampler(threading.Thread):
         self._active: Dict[str, str] = {}
         self._above_since: Dict[str, float] = {}
         self._life: Dict[str, Tuple[Set[int], bool]] = {}
+        # 静音期间被抑制的告警（key -> 基本信息），解除静音时汇总补报一次
+        self._suppressed: Dict[str, Dict[str, Any]] = {}
+        self._sup_lock = threading.Lock()
+        self._muted = False
         self._svc_seen: Dict[str, float] = {}
         self._proc_rows: Dict[str, List[Dict[str, Any]]] = {}
         self._prev_net: Optional[Tuple[float, int, int]] = None
@@ -691,22 +695,69 @@ class Sampler(threading.Thread):
         return f"{v:.1f}".rstrip("0").rstrip(".")
 
     def _emit(self, key: str, level: str, title: str, message: str,
-              value: float, threshold: float) -> Optional[Dict[str, Any]]:
+              value: float, threshold: float, muted: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock:
             self._event_seq += 1
             event = {
                 "id": self._event_seq, "key": key, "level": level, "title": title,
                 "message": message, "value": round(value, 1), "threshold": threshold,
                 "ts": time.time(), "time": time.strftime("%H:%M:%S"),
+                "muted": bool(muted),
             }
             self._events.append(event)
             return event
+
+    def _alert(self, key: str, level: str, title: str, message: str,
+               value: float, threshold: float, muted: bool) -> None:
+        """静音时不推送，只记下被抑制的告警，解除静音时汇总补报。"""
+        if not muted:
+            self._emit(key, level, title, message, value, threshold)
+            return
+        with self._sup_lock:
+            self._suppressed[key] = {"level": level, "title": title,
+                                     "message": message, "ts": time.time()}
+
+    def flush_muted(self) -> int:
+        """解除静音：把静音期间被抑制的告警汇总成一条事件，并让仍超标的项立刻重推。"""
+        with self._sup_lock:
+            items = self._suppressed
+            self._suppressed = {}
+        self._muted = False
+        if not items:
+            return 0
+        for key in items:
+            # 清掉冷却时间，取消静音后仍超标的告警下一帧就会重新推送
+            self._notify_at.pop(key, None)
+        titles = [v["title"] for v in items.values()]
+        more = f" 等 {len(titles)} 项" if len(titles) > 5 else ""
+        self._emit("mute:summary", "info", "静音结束",
+                   f"静音期间抑制了 {len(titles)} 条告警：{'、'.join(titles[:5])}{more}",
+                   0, 0)
+        return len(titles)
+
+    def set_mute(self, minutes: float) -> Tuple[float, int]:
+        """设置静音时长（分钟），<=0 表示取消静音。
+
+        返回 (静音截止时间戳, 本次解除静音时补报的被抑制告警条数)。
+        """
+        minutes = max(0.0, min(24 * 60.0, float(minutes or 0)))
+        until = time.time() + minutes * 60 if minutes > 0 else 0.0
+        self.store.update({"mute_until": until})
+        if until > time.time():
+            self._muted = True
+            return until, 0
+        return until, self.flush_muted()
 
     def _evaluate(self, system: Dict[str, Any], services: List[Dict[str, Any]],
                   cfg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         th = cfg["thresholds"]
         now = time.time()
         sustain = float(th.get("sustain_seconds", 0) or 0)
+        muted = now < float(cfg.get("mute_until", 0) or 0)
+        if self._muted and not muted:
+            # 静音自然到期：补一条汇总，让用户知道这期间漏掉了什么
+            self.flush_muted()
+        self._muted = muted
         active: List[Dict[str, Any]] = []
         seen_keys: Set[str] = set()
 
@@ -717,9 +768,11 @@ class Sampler(threading.Thread):
             if value <= threshold:
                 self._above_since.pop(key, None)
                 if self._active.pop(key, None) is not None:
+                    with self._sup_lock:
+                        self._suppressed.pop(key, None)
                     self._emit(key, "ok", title,
                                f"{title}已恢复（{self._num(value)}{unit} ≤ {self._num(threshold)}{unit}）",
-                               value, threshold)
+                               value, threshold, muted=muted)
                 return
             since = self._above_since.setdefault(key, now)
             if sustain and now - since < sustain:
@@ -727,13 +780,14 @@ class Sampler(threading.Thread):
             level = "critical" if value > threshold * 1.25 else "warn"
             msg = f"{title}：{self._num(value)}{unit}，超过阈值 {self._num(threshold)}{unit}"
             active.append({"key": key, "title": title, "level": level, "value": round(value, 1),
-                           "threshold": threshold, "message": msg, "ts": now,
-                           "muted": now < float(cfg.get("mute_until", 0) or 0)})
+                           "threshold": threshold, "message": msg, "ts": now, "muted": muted})
             is_new = key not in self._active
             last = self._notify_at.get(key, 0.0)
-            if (is_new or now - last >= int(cfg.get("cooldown", 60))) and now >= float(cfg.get("mute_until", 0) or 0):
-                self._notify_at[key] = now
-                self._emit(key, level, title, msg, value, threshold)
+            if is_new or now - last >= int(cfg.get("cooldown", 60)):
+                # 静音期间不更新冷却时间戳，这样解除静音后仍超标的项会立刻补推
+                if not muted:
+                    self._notify_at[key] = now
+                self._alert(key, level, title, msg, value, threshold, muted)
             self._active[key] = level
 
         check("system_cpu", "系统 CPU 使用率", system["cpu"], th["system_cpu"], "%")
@@ -750,8 +804,6 @@ class Sampler(threading.Thread):
 
         # 监控名单里的服务：重启 / 退出检测
         def notify_life(svc_name: str) -> bool:
-            if now < float(cfg.get("mute_until", 0) or 0):
-                return False
             if now - self._notify_at.get(f"life:{svc_name}", 0.0) <= 30:
                 return False
             self._notify_at[f"life:{svc_name}"] = now
@@ -767,8 +819,9 @@ class Sampler(threading.Thread):
                 new_pids = now_pids - prev_pids
                 gone = prev_pids - now_pids
                 if new_pids and gone and notify_life(s["name"]):
-                    self._emit(f"life:{s['name']}", "info", f"{s['name']} 可能已重启",
-                               f"新实例 {len(new_pids)} 个、退出 {len(gone)} 个", len(new_pids), 0)
+                    self._alert(f"life:{s['name']}", "info", f"{s['name']} 可能已重启",
+                                f"新实例 {len(new_pids)} 个、退出 {len(gone)} 个",
+                                len(new_pids), 0, muted)
             self._life[s["name"]] = (now_pids, bool(s["watched"]))
 
         # 整个服务消失（最后一个实例也退出了）：上面的循环看不到它，需要单独判断
@@ -776,8 +829,9 @@ class Sampler(threading.Thread):
             if svc_name in names_now:
                 continue
             if was_watched and prev_pids and notify_life(svc_name):
-                self._emit(f"life:{svc_name}", "warn", f"{svc_name} 已退出",
-                           f"服务 {svc_name} 的所有实例已消失", 0, 0)
+                # 静音期间也要留痕，否则服务在静音期退出后就彻底无感知了
+                self._alert(f"life:{svc_name}", "warn", f"{svc_name} 已退出",
+                            f"服务 {svc_name} 的所有实例已消失", 0, 0, muted)
             self._life.pop(svc_name, None)
             self._notify_at.pop(f"life:{svc_name}", None)
 
@@ -915,10 +969,21 @@ async def remove_watch(name: str) -> Dict[str, Any]:
 
 @app.post("/api/mute")
 async def mute(payload: Dict[str, Any]) -> Dict[str, Any]:
-    minutes = float(payload.get("minutes", 0) or 0)
-    until = time.time() + minutes * 60 if minutes > 0 else 0.0
-    CONFIG.update({"mute_until": until})
-    return {"ok": True, "mute_until": until}
+    try:
+        minutes = float(payload.get("minutes", 0) or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="minutes 必须是数字")
+    if minutes != minutes:  # NaN 防御
+        minutes = 0.0
+    until, restored = SAMPLER.set_mute(minutes)
+    now = time.time()
+    return {
+        "ok": True,
+        "mute_until": until,
+        "muted": until > now,
+        "remain_seconds": max(0, int(until - now)),
+        "suppressed": restored,
+    }
 
 
 # --------------------------------------------------------------------------- #

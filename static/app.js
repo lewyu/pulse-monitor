@@ -263,8 +263,9 @@
 
   // ---------------------------------------------------------------- 告警条
   function renderAlertBar(snap) {
+    // 一律用「当前是否静音」决定样式，避免取消静音后残留上一帧的灰色
     const muted = (snap.mute_until || 0) > Date.now() / 1000;
-    const sig = snap.alerts.map((a) => `${a.key}:${a.level}:${a.value}:${a.muted}`).join('|') + `#${muted}`;
+    const sig = snap.alerts.map((a) => `${a.key}:${a.level}:${a.value}`).join('|') + `#${muted}`;
     if (sig === state.alertSig) return;
     state.alertSig = sig;
     const bar = $('alertBar');
@@ -285,7 +286,7 @@
       const isMem = a.key.includes(':mem');
       const val = isMem ? `${Math.round(a.value)} MB` : `${a.value}%`;
       const thr = isMem ? `${Math.round(a.threshold)} MB` : `${a.threshold}%`;
-      chips.push(`<span class="chip ${a.level} ${a.muted ? 'muted' : ''}" title="${esc(a.message)}">
+      chips.push(`<span class="chip ${a.level} ${muted ? 'muted' : ''}" title="${esc(a.message)}">
         <b>${esc(a.title)}</b> ${esc(val)} / ${esc(thr)}</span>`);
     });
     bar.innerHTML = chips.join('');
@@ -461,10 +462,10 @@
       return;
     }
     list.innerHTML = events.slice().reverse().map((e) => `
-      <li>
+      <li${e.muted ? ' class="muted"' : ''}>
         <span class="t">${esc(e.time)}</span>
         <span class="lvl ${esc(e.level)}"></span>
-        <span class="msg">${esc(e.message)}</span>
+        <span class="msg">${esc(e.message)}${e.muted ? '<em class="mtag">静音期</em>' : ''}</span>
       </li>`).join('');
   }
 
@@ -494,7 +495,8 @@
     const fresh = events.filter((e) => e.id > state.lastEventId);
     if (!fresh.length) return;
     state.lastEventId = Math.max(...fresh.map((e) => e.id));
-    fresh.forEach((e) => { showToast(e); browserNotify(e); });
+    // muted=true 表示这条事件产生时正处于静音期，只留痕不打扰
+    fresh.filter((e) => !e.muted).forEach((e) => { showToast(e); browserNotify(e); });
   }
 
   const TOAST_ICON = { warn: '#i-alert', critical: '#i-alert', ok: '#i-check', info: '#i-info' };
@@ -508,7 +510,7 @@
     el.innerHTML = `
       <span class="ticon"><svg class="ico"><use href="${TOAST_ICON[e.level] || '#i-info'}"/></svg></span>
       <div class="tbody">
-        <div class="tt"><span>${TOAST_TITLE[e.level] || '提示'} · ${esc(e.title || '')}</span><time>${esc(e.time || '')}</time></div>
+        <div class="tt"><span>${e.key === 'mute:summary' ? '静音' : (TOAST_TITLE[e.level] || '提示')} · ${esc(e.title || '')}</span><time>${esc(e.time || '')}</time></div>
         <div class="tm">${esc(e.message || '')}</div>
       </div>
       <span class="prog" style="animation-duration:${ttl}ms"></span>`;
@@ -829,6 +831,18 @@
     btn.classList.toggle('active', !!muted);
     btn.querySelector('use').setAttribute('href', muted ? '#i-bell-off' : '#i-bell');
     btn.title = muted ? `静音中，至 ${fmtClock(snap.mute_until)}（M）` : '静音告警（M）';
+    // 未静音时「取消静音」没有意义，置灰避免误点
+    const off = document.querySelector('#muteMenu button[data-mute="0"]');
+    if (off) {
+      off.disabled = !muted;
+      off.textContent = muted ? '取消静音' : '当前未静音';
+    }
+    const title = document.querySelector('#muteMenu .menu-title');
+    if (title) {
+      title.textContent = muted
+        ? `静音中，还剩 ${Math.max(1, Math.ceil(((snap.mute_until || 0) - Date.now() / 1000) / 60))} 分钟`
+        : '静音告警';
+    }
   }
 
   async function setMute(minutes) {
@@ -837,14 +851,19 @@
       if (state.cfg) state.cfg.mute_until = res.mute_until;
       if (state.snap) {
         state.snap.mute_until = res.mute_until;
+        // 取消静音的瞬间就把本帧告警恢复为正常色，不必等服务端下一帧
+        state.snap.alerts.forEach((a) => { a.muted = !!res.muted; });
         state.alertSig = '';
         renderAlertBar(state.snap);
       }
       updateMuteUI();
+      const n = Number(res.suppressed) || 0;
       showToast({
         level: 'ok',
         title: minutes ? `已静音 ${minutes} 分钟` : '已取消静音',
-        message: minutes ? '期间不再推送告警，指标仍会继续采集' : '告警推送已恢复',
+        message: minutes
+          ? '期间不再推送告警，指标仍会继续采集'
+          : (n ? `告警推送已恢复，静音期间曾有 ${n} 项告警被抑制` : '告警推送已恢复'),
         time: fmtClock(Date.now() / 1000),
       });
     } catch (err) {
@@ -970,7 +989,7 @@
     });
     $('muteMenu').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-mute]');
-      if (!btn) return;
+      if (!btn || btn.disabled) return;
       $('muteMenu').classList.add('hidden');
       setMute(Number(btn.dataset.mute));
     });
