@@ -115,6 +115,9 @@ body {
 .icon-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .icon-btn.sm { width: 30px; height: 30px; }
 .icon-btn.active { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); background: var(--danger-soft); }
+/* 永久静音：实心告警色，提醒「推送已被长期关闭」 */
+.icon-btn.forever { color: #fff; border-color: var(--danger); background: var(--danger); }
+.icon-btn.forever:hover { color: #fff; background: color-mix(in srgb, var(--danger) 84%, #000); border-color: var(--danger); }
 
 .btn {
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
@@ -140,10 +143,10 @@ body {
 }
 .menu button:hover { background: var(--surface-3); color: var(--text); }
 .menu button.danger { color: var(--danger); }
-.menu button:disabled {
-  color: var(--muted); cursor: default; opacity: .65; background: none;
-  border-top: 1px solid var(--line); border-radius: 0; margin-top: 4px; padding-top: 8px;
-}
+.menu button.forever { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); border-radius: 0 0 8px 8px; }
+.menu button.forever.on { color: var(--danger); font-weight: 600; }
+.menu button.forever.on::after { content: "·已启用"; font-weight: 400; font-size: 11.5px; color: var(--muted); }
+.menu button:disabled { color: var(--muted); cursor: default; opacity: .65; background: none; }
 
 /* ---------------- 布局 ---------------- */
 main { max-width: 1500px; margin: 0 auto; padding: 18px 26px 36px; }

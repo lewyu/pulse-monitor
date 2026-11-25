@@ -46,6 +46,11 @@ TOKEN = os.environ.get("PULSE_TOKEN", "").strip()
 IS_WINDOWS = os.name == "nt"
 CORES = psutil.cpu_count(logical=True) or 1
 
+# 「永久静音」用 2100-01-01 这个哨兵时间戳表示：JSON 里存 Infinity 会让前端
+# JSON.parse 直接失败，所以用一个足够远、又能被 time_t 正常处理的有限值。
+MUTE_FOREVER_UNTIL = 4102444800.0
+MUTE_FOREVER_MIN = 50 * 365 * 24 * 60  # 超过 50 年即视为永久
+
 SYSTEM_USERS = {
     "nt authority\\system", "nt authority\\local service", "nt authority\\network service",
     "system", "localsystem", "root", "daemon", "window manager",
@@ -685,6 +690,7 @@ class Sampler(threading.Thread):
             "thresholds": cfg["thresholds"],
             "watch": cfg.get("watch", []),
             "mute_until": cfg.get("mute_until", 0),
+            "mute_forever": (float(cfg.get("mute_until", 0) or 0) - now) >= MUTE_FOREVER_MIN,
             "source": self.source.kind,
             "error": self._error,
         }
@@ -735,13 +741,16 @@ class Sampler(threading.Thread):
                    0, 0)
         return len(titles)
 
-    def set_mute(self, minutes: float) -> Tuple[float, int]:
-        """设置静音时长（分钟），<=0 表示取消静音。
+    def set_mute(self, minutes: float, forever: bool = False) -> Tuple[float, int]:
+        """设置静音时长，minutes<=0 表示取消静音，forever=True 表示永久静音。
 
         返回 (静音截止时间戳, 本次解除静音时补报的被抑制告警条数)。
         """
-        minutes = max(0.0, min(24 * 60.0, float(minutes or 0)))
-        until = time.time() + minutes * 60 if minutes > 0 else 0.0
+        if forever:
+            until = MUTE_FOREVER_UNTIL
+        else:
+            minutes = max(0.0, min(24 * 60.0, float(minutes or 0)))
+            until = time.time() + minutes * 60 if minutes > 0 else 0.0
         self.store.update({"mute_until": until})
         if until > time.time():
             self._muted = True
@@ -969,19 +978,24 @@ async def remove_watch(name: str) -> Dict[str, Any]:
 
 @app.post("/api/mute")
 async def mute(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """minutes=N 静音 N 分钟；minutes=0 取消；forever=true 永久静音。"""
+    forever = bool(payload.get("forever"))
     try:
         minutes = float(payload.get("minutes", 0) or 0)
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="minutes 必须是数字")
     if minutes != minutes:  # NaN 防御
         minutes = 0.0
-    until, restored = SAMPLER.set_mute(minutes)
+    until, restored = SAMPLER.set_mute(minutes, forever=forever)
     now = time.time()
+    muted = until > now
+    remain = max(0, int(until - now))
     return {
         "ok": True,
         "mute_until": until,
-        "muted": until > now,
-        "remain_seconds": max(0, int(until - now)),
+        "muted": muted,
+        "forever": muted and remain >= MUTE_FOREVER_MIN,
+        "remain_seconds": remain,
         "suppressed": restored,
     }
 

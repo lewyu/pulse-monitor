@@ -265,14 +265,16 @@
   function renderAlertBar(snap) {
     // 一律用「当前是否静音」决定样式，避免取消静音后残留上一帧的灰色
     const muted = (snap.mute_until || 0) > Date.now() / 1000;
-    const sig = snap.alerts.map((a) => `${a.key}:${a.level}:${a.value}`).join('|') + `#${muted}`;
+    const sig = snap.alerts.map((a) => `${a.key}:${a.level}:${a.value}`).join('|')
+      + '#' + (muted ? (snap.mute_forever ? 'forever' : Math.round((snap.mute_until || 0) / 60)) : '0');
     if (sig === state.alertSig) return;
     state.alertSig = sig;
     const bar = $('alertBar');
     const chips = [];
     if (muted) {
+      const when = snap.mute_forever ? '永久静音' : `静音至 ${fmtClock(snap.mute_until)}`;
       chips.push(`<span class="chip info"><svg class="ico" style="width:13px;height:13px"><use href="#i-bell-off"/></svg>
-        静音至 ${fmtClock(snap.mute_until)}</span>`);
+        ${when}</span>`);
     }
     if (!snap.alerts.length) {
       if (!muted) {
@@ -505,6 +507,13 @@
   function showToast(e) {
     const box = $('toasts');
     const ttl = e.level === 'critical' ? 11000 : 6500;
+    // 最多保留 4 条：必须同步从 DOM 摘掉最老的，dismiss() 只打标记、动画结束才移除，
+    // 拿它当循环条件会永远循环（第 5 条 toast 出现时页面直接卡死）
+    while (box.children.length >= 4) {
+      const oldest = box.firstElementChild;
+      if (!oldest) break;
+      oldest.remove();
+    }
     const el = document.createElement('div');
     el.className = `toast ${e.level || 'info'}`;
     el.innerHTML = `
@@ -517,7 +526,6 @@
     el.addEventListener('click', () => dismiss(el));
     box.appendChild(el);
     setTimeout(() => dismiss(el), ttl);
-    while (box.children.length > 4) dismiss(box.firstElementChild);
   }
 
   function dismiss(el) {
@@ -826,31 +834,38 @@
   // ---------------------------------------------------------------- 静音
   function updateMuteUI() {
     const snap = state.snap;
-    const muted = snap && (snap.mute_until || 0) > Date.now() / 1000;
+    const muted = !!(snap && (snap.mute_until || 0) > Date.now() / 1000);
+    const forever = muted && !!snap.mute_forever;
     const btn = $('muteBtn');
-    btn.classList.toggle('active', !!muted);
+    btn.classList.toggle('active', muted);
+    btn.classList.toggle('forever', forever);
     btn.querySelector('use').setAttribute('href', muted ? '#i-bell-off' : '#i-bell');
-    btn.title = muted ? `静音中，至 ${fmtClock(snap.mute_until)}（M）` : '静音告警（M）';
+    btn.title = forever ? '永久静音中（M）'
+      : muted ? `静音中，至 ${fmtClock(snap.mute_until)}（M）` : '静音告警（M）';
     // 未静音时「取消静音」没有意义，置灰避免误点
     const off = document.querySelector('#muteMenu button[data-mute="0"]');
     if (off) {
       off.disabled = !muted;
       off.textContent = muted ? '取消静音' : '当前未静音';
     }
+    const always = document.querySelector('#muteMenu button[data-mute="forever"]');
+    if (always) always.classList.toggle('on', forever);
     const title = document.querySelector('#muteMenu .menu-title');
     if (title) {
-      title.textContent = muted
-        ? `静音中，还剩 ${Math.max(1, Math.ceil(((snap.mute_until || 0) - Date.now() / 1000) / 60))} 分钟`
-        : '静音告警';
+      title.textContent = forever ? '永久静音中'
+        : muted ? `静音中，还剩 ${Math.max(1, Math.ceil(((snap.mute_until || 0) - Date.now() / 1000) / 60))} 分钟`
+          : '静音告警';
     }
   }
 
-  async function setMute(minutes) {
+  async function setMute(minutes, forever = false) {
     try {
-      const res = await api('/api/mute', { method: 'POST', body: JSON.stringify({ minutes }) });
+      const body = forever ? { forever: true } : { minutes };
+      const res = await api('/api/mute', { method: 'POST', body: JSON.stringify(body) });
       if (state.cfg) state.cfg.mute_until = res.mute_until;
       if (state.snap) {
         state.snap.mute_until = res.mute_until;
+        state.snap.mute_forever = !!res.forever;
         // 取消静音的瞬间就把本帧告警恢复为正常色，不必等服务端下一帧
         state.snap.alerts.forEach((a) => { a.muted = !!res.muted; });
         state.alertSig = '';
@@ -860,10 +875,12 @@
       const n = Number(res.suppressed) || 0;
       showToast({
         level: 'ok',
-        title: minutes ? `已静音 ${minutes} 分钟` : '已取消静音',
-        message: minutes
-          ? '期间不再推送告警，指标仍会继续采集'
-          : (n ? `告警推送已恢复，静音期间曾有 ${n} 项告警被抑制` : '告警推送已恢复'),
+        title: forever ? '已永久静音' : minutes ? `已静音 ${minutes} 分钟` : '已取消静音',
+        message: forever
+          ? '告警推送将一直关闭，直到你手动点「取消静音」'
+          : minutes
+            ? '期间不再推送告警，指标仍会继续采集'
+            : (n ? `告警推送已恢复，静音期间曾有 ${n} 项告警被抑制` : '告警推送已恢复'),
         time: fmtClock(Date.now() / 1000),
       });
     } catch (err) {
@@ -991,7 +1008,9 @@
       const btn = e.target.closest('button[data-mute]');
       if (!btn || btn.disabled) return;
       $('muteMenu').classList.add('hidden');
-      setMute(Number(btn.dataset.mute));
+      const val = btn.dataset.mute;
+      if (val === 'forever') setMute(0, true);
+      else setMute(Number(val));
     });
     document.addEventListener('click', (e) => {
       if (!e.target.closest('.mute-wrap')) $('muteMenu').classList.add('hidden');
