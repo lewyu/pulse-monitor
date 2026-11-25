@@ -1,0 +1,20 @@
+{
+  "interval": 2.0,
+  "cooldown": 60,
+  "thresholds": {
+    "system_cpu": 85.0,
+    "system_mem": 85.0,
+    "disk": 90.0,
+    "service_cpu": 60.0,
+    "service_mem_mb": 1024.0,
+    "alert_all_services": false
+  },
+  "watch": [],
+  "exclude": [
+    "Idle",
+    "System Idle Process",
+    "Memory Compression"
+  ],
+  "notify_browser": true,
+  "hide_system": true
+}
